@@ -1,0 +1,24 @@
+# Drop-in Cordis patch for DeepSeek Harness (`dsh --profile web --patch cordis.patch.yml`)
+# Unlocks the official Plugins -> Computer use UI, System Permissions panel,
+# per-app consent dialogs with native Linux icons, Live Session Panel apps, and
+# DeepSeek's native `cua` object runtime (`cua_run_code` / PTC) on Linux X11.
+
+- id: ui-cua
+  disabled: false
+  config:
+    enabled: true
+    blockSystemInput: false
+
+- id: cua-runtime
+  config:
+    - id: cua-provider-registry
+      name: '@deepseek-ai/dsh-computer-use'
+      inject:
+        - cuaEnabled
+    - id: cua-linux
+      name: 'dsh-cua-linux'
+      inject:
+        - cuaEnabled
+      config:
+        agentPreset: ptc
+        offerSkill: true

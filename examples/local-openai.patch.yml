@@ -1,0 +1,53 @@
+# Example Cordis patch pairing dsh-cua-linux with a local OpenAI-compatible
+# multimodal endpoint (e.g., Project Maya, llama.cpp, or vLLM on http://127.0.0.1:8080/v1).
+# Set LOCAL_LLM_API_KEY=local in your environment before launching `dsh web`.
+
+- id: llm-pi-ai
+  config:
+    providers:
+      local-openai:
+        displayName: "Local OpenAI-Compatible Server"
+        api: openai-completions
+        baseURL: "http://127.0.0.1:8080/v1"
+        apiKeyEnv: LOCAL_LLM_API_KEY
+        compat:
+          thinkingFormat: deepseek
+        models:
+          - id: deepseek-v4.1-flash
+            name: "DeepSeek-V4.1-Flash (Local Vision + CUA)"
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              max: max
+
+- id: agent-default-model
+  config:
+    provider: local-openai
+    model: deepseek-v4.1-flash
+
+- id: ui-cua
+  disabled: false
+  config:
+    enabled: true
+    blockSystemInput: false
+
+- id: cua-runtime
+  config:
+    - id: cua-provider-registry
+      name: '@deepseek-ai/dsh-computer-use'
+      inject:
+        - cuaEnabled
+    - id: cua-linux
+      name: 'dsh-cua-linux'
+      inject:
+        - cuaEnabled
+      config:
+        agentPreset: ptc
+        offerSkill: true

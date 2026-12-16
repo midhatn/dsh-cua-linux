@@ -1,0 +1,1747 @@
+#!/usr/bin/env python3
+"""
+Native Linux X11 + AT-SPI2 Computer Use Helper for DeepSeek Harness (@deepseek-ai/dsh-cua).
+
+Implements the DeepSeek Harness native CUA NDJSON protocol over stdin/stdout using:
+  - Wnck-3.0 + GdkX11-3.0 + GdkPixbuf-2.0 (window discovery, bounds, activation, screenshots, icons)
+  - Atspi-2.0 (accessibility tree formatted in DeepSeek AX syntax, actions, text/value setters)
+  - Gio-2.0 + Gtk-3.0 (.desktop application discovery, launching, Freedesktop icon resolution)
+  - xdotool + xclip (mouse, drag, scroll, keyboard, clipboard-preserving paste)
+
+Stdout is strictly reserved for NDJSON responses; all diagnostics go to stderr.
+Pass `--check` to verify system dependencies and exit.
+"""
+
+from __future__ import annotations
+
+import base64
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+if "--check" in sys.argv[1:]:
+    ok = True
+    print(f"Python: {sys.version.split()[0]}")
+    print(f"DISPLAY: {os.environ.get('DISPLAY', '<unset>')}")
+    for tool in ("xdotool", "xclip", "gtk-launch"):
+        found = shutil.which(tool)
+        print(f"  [{'OK' if found else 'MISSING'}] binary: {tool} ({found or 'install via apt/dnf/pacman'})")
+        if tool in ("xdotool", "xclip") and not found:
+            ok = False
+    try:
+        import gi
+        for ns, ver in [("GLib", "2.0"), ("Gio", "2.0"), ("Gdk", "3.0"), ("GdkX11", "3.0"), ("GdkPixbuf", "2.0"), ("Gtk", "3.0"), ("Wnck", "3.0"), ("Atspi", "2.0")]:
+            try:
+                gi.require_version(ns, ver)
+                __import__(f"gi.repository.{ns}")
+                print(f"  [OK] GI typelib: {ns}-{ver}")
+            except Exception as exc:
+                print(f"  [MISSING] GI typelib: {ns}-{ver} ({exc})")
+                ok = False
+    except Exception as exc:
+        print(f"  [MISSING] PyGObject (gi): {exc}")
+        ok = False
+    sys.exit(0 if ok else 1)
+
+os.environ.setdefault("DISPLAY", ":0")
+if not os.environ.get("XAUTHORITY") and os.environ.get("DISPLAY", "").startswith(":0"):
+    _default_xauth = os.path.join(os.path.expanduser("~"), ".Xauthority")
+    if os.path.exists(_default_xauth):
+        os.environ["XAUTHORITY"] = _default_xauth
+os.environ.setdefault("NO_AT_BRIDGE", "0")
+os.environ.setdefault("G_MESSAGES_DEBUG", "")
+
+# Reserve original fd 1 exclusively for NDJSON protocol; redirect C-level stdout -> stderr.
+_ORIG_STDOUT_FD = os.dup(1)
+os.dup2(2, 1)
+_PROTO_OUT = os.fdopen(_ORIG_STDOUT_FD, "w", buffering=1, encoding="utf-8")
+
+import gi  # noqa: E402
+
+gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("Wnck", "3.0")
+gi.require_version("Atspi", "2.0")
+
+from gi.repository import Atspi, Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gtk, Wnck  # noqa: E402
+
+Gtk.init_check([])
+Wnck.set_client_type(Wnck.ClientType.PAGER)
+
+HELPER_PATH = os.path.abspath(__file__)
+
+ATSPI_TO_AX_ROLE: dict[str, str] = {
+    "frame": "AXWindow",
+    "window": "AXWindow",
+    "dialog": "AXSheet",
+    "alert": "AXSheet",
+    "file chooser": "AXSheet",
+    "push button": "AXButton",
+    "toggle button": "AXButton",
+    "button": "AXButton",
+    "check box": "AXCheckBox",
+    "check menu item": "AXMenuItem",
+    "radio button": "AXRadioButton",
+    "radio menu item": "AXMenuItem",
+    "text": "AXTextArea",
+    "entry": "AXTextField",
+    "password text": "AXTextField",
+    "spin button": "AXIncrementor",
+    "combo box": "AXComboBox",
+    "slider": "AXSlider",
+    "label": "AXStaticText",
+    "static": "AXStaticText",
+    "heading": "AXHeading",
+    "paragraph": "AXStaticText",
+    "link": "AXLink",
+    "menu bar": "AXMenuBar",
+    "menu": "AXMenu",
+    "menu item": "AXMenuItem",
+    "popup menu": "AXMenu",
+    "page tab list": "AXTabGroup",
+    "page tab": "AXTab",
+    "list": "AXList",
+    "list box": "AXList",
+    "list item": "AXRow",
+    "table": "AXTable",
+    "tree": "AXOutline",
+    "tree table": "AXOutline",
+    "table row": "AXRow",
+    "tree item": "AXRow",
+    "table cell": "AXCell",
+    "column header": "AXButton",
+    "row header": "AXStaticText",
+    "scroll pane": "AXScrollArea",
+    "scroll bar": "AXScrollBar",
+    "tool bar": "AXToolbar",
+    "status bar": "AXGroup",
+    "panel": "AXGroup",
+    "filler": "AXGroup",
+    "section": "AXGroup",
+    "grouping": "AXGroup",
+    "split pane": "AXSplitGroup",
+    "document web": "AXWebArea",
+    "document frame": "AXWebArea",
+    "image": "AXImage",
+    "icon": "AXImage",
+    "progress bar": "AXProgressIndicator",
+    "separator": "AXSplitter",
+    "terminal": "AXTextArea",
+    "application": "AXApplication",
+    "canvas": "AXGroup",
+    "layered pane": "AXGroup",
+    "viewport": "AXScrollArea",
+    "form": "AXGroup",
+    "landmark": "AXGroup",
+    "article": "AXGroup",
+    "navigation": "AXGroup",
+}
+
+VALUE_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXComboBox",
+    "AXSlider",
+    "AXStepper",
+    "AXIncrementor",
+    "AXCheckBox",
+    "AXRadioButton",
+}
+
+KEY_MAP: dict[str, str] = {
+    "return": "Return",
+    "enter": "Return",
+    "kp_enter": "KP_Enter",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "delete": "BackSpace",
+    "forwarddelete": "Delete",
+    "del": "Delete",
+    "escape": "Escape",
+    "esc": "Escape",
+    "up": "Up",
+    "arrowup": "Up",
+    "down": "Down",
+    "arrowdown": "Down",
+    "left": "Left",
+    "arrowleft": "Left",
+    "right": "Right",
+    "arrowright": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "page_up": "Prior",
+    "pagedown": "Next",
+    "page_down": "Next",
+    "insert": "Insert",
+    "command": "Super_L",
+    "cmd": "Super_L",
+    "meta": "Super_L",
+    "super": "Super_L",
+    "win": "Super_L",
+    "control": "Control_L",
+    "ctrl": "Control_L",
+    "option": "Alt_L",
+    "alt": "Alt_L",
+    "shift": "Shift_L",
+    "capslock": "Caps_Lock",
+    "fn": "XF86WakeUp",
+    "minus": "minus",
+    "equal": "equal",
+    "plus": "plus",
+    "slash": "slash",
+    "backslash": "backslash",
+    "comma": "comma",
+    "period": "period",
+    "semicolon": "semicolon",
+    "apostrophe": "apostrophe",
+    "grave": "grave",
+    "bracketleft": "bracketleft",
+    "bracketright": "bracketright",
+}
+
+MODIFIER_MAP: dict[str, str] = {
+    "command": "Super_L",
+    "cmd": "Super_L",
+    "win": "Super_L",
+    "super": "Super_L",
+    "control": "Control_L",
+    "ctrl": "Control_L",
+    "option": "Alt_L",
+    "alt": "Alt_L",
+    "shift": "Shift_L",
+}
+
+MOUSE_BTN_MAP: dict[str, str] = {
+    "left": "1",
+    "middle": "2",
+    "right": "3",
+}
+
+
+class NativeFailure(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def pump_glib(rounds: int = 32) -> None:
+    disp = Gdk.Display.get_default()
+    if disp is not None:
+        disp.sync()
+    for _ in range(rounds):
+        if not Gtk.events_pending():
+            break
+        Gtk.main_iteration_do(False)
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        if not ctx.iteration(False):
+            break
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_proc_exe(pid: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+
+
+def read_proc_comm(pid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip() or None
+    except OSError:
+        return None
+
+
+def read_proc_ppid(pid: int) -> int | None:
+    try:
+        txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        idx = txt.rfind(")")
+        if idx > 0:
+            fields = txt[idx + 2 :].split()
+            if len(fields) >= 2:
+                return int(fields[1])
+    except Exception:
+        pass
+    return None
+
+
+def get_process_tree_pids(root_pid: int) -> set[int]:
+    result = {root_pid}
+    try:
+        children_map: dict[int, list[int]] = {}
+        for entry in os.scandir("/proc"):
+            if entry.name.isdigit():
+                p = int(entry.name)
+                pp = read_proc_ppid(p)
+                if pp is not None:
+                    children_map.setdefault(pp, []).append(p)
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            for ch in children_map.get(cur, ()):
+                if ch not in result:
+                    result.add(ch)
+                    stack.append(ch)
+    except Exception:
+        pass
+    return result
+
+
+def pixbuf_to_png_data_url(pixbuf: GdkPixbuf.Pixbuf | None, size: int = 48) -> str | None:
+    if pixbuf is None:
+        return None
+    try:
+        w = pixbuf.get_width()
+        h = pixbuf.get_height()
+        if w <= 0 or h <= 0:
+            return None
+        if w != size or h != size:
+            pixbuf = pixbuf.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+            if pixbuf is None:
+                return None
+        ok, buf = pixbuf.save_to_bufferv("png", [], [])
+        if not ok or not buf:
+            return None
+        b64 = base64.b64encode(buf).decode("ascii")
+        url = f"data:image/png;base64,{b64}"
+        if len(url) <= 65536:
+            return url
+    except Exception:
+        pass
+    return None
+
+
+def resolve_icon_data_url(icon_spec: str | None, fallback_pixbuf: GdkPixbuf.Pixbuf | None = None) -> str | None:
+    theme = Gtk.IconTheme.get_default()
+    candidates: list[str] = []
+    if icon_spec:
+        candidates.append(icon_spec)
+        if icon_spec.endswith(".desktop"):
+            info = Gio.DesktopAppInfo.new(icon_spec)
+            if info:
+                ic = info.get_icon()
+                if ic:
+                    ic_str = ic.to_string()
+                    if ic_str:
+                        candidates.insert(0, ic_str)
+        elif "/" in icon_spec:
+            p = Path(icon_spec)
+            if p.is_file() and p.suffix.lower() in (".png", ".svg", ".xpm", ".ico"):
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), 48, 48, True)
+                    res = pixbuf_to_png_data_url(pb, 48)
+                    if res:
+                        return res
+                except Exception:
+                    pass
+            candidates.append(p.stem)
+            candidates.append(p.name)
+
+    for cand in candidates:
+        if not cand:
+            continue
+        if "/" in cand and os.path.isfile(cand):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(cand, 48, 48, True)
+                res = pixbuf_to_png_data_url(pb, 48)
+                if res:
+                    return res
+            except Exception:
+                pass
+        if theme is not None:
+            for name in (cand, cand.lower()):
+                try:
+                    pb = theme.load_icon(name, 48, Gtk.IconLookupFlags.FORCE_SIZE)
+                    res = pixbuf_to_png_data_url(pb, 48)
+                    if res:
+                        return res
+                except Exception:
+                    pass
+
+    if fallback_pixbuf is not None:
+        return pixbuf_to_png_data_url(fallback_pixbuf, 48)
+
+    if theme is not None:
+        for fallback in ("application-x-executable", "utilities-terminal", "system-run"):
+            try:
+                pb = theme.load_icon(fallback, 48, Gtk.IconLookupFlags.FORCE_SIZE)
+                res = pixbuf_to_png_data_url(pb, 48)
+                if res:
+                    return res
+            except Exception:
+                pass
+    return None
+
+
+def map_key(key: str) -> str:
+    k = key.strip()
+    low = k.lower()
+    if low in KEY_MAP:
+        return KEY_MAP[low]
+    if re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", low):
+        return low.upper()
+    if len(k) == 1:
+        if k == " ":
+            return "space"
+        if k.isalnum():
+            return k
+        special = {
+            "-": "minus", "=": "equal", "+": "plus", "[": "bracketleft",
+            "]": "bracketright", "{": "braceleft", "}": "braceright",
+            ";": "semicolon", ":": "colon", "'": "apostrophe", '"': "quotedbl",
+            ",": "comma", ".": "period", "/": "slash", "?": "question",
+            "\\": "backslash", "|": "bar", "`": "grave", "~": "asciitilde",
+            "!": "exclam", "@": "at", "#": "numbersign", "$": "dollar",
+            "%": "percent", "^": "asciicircum", "&": "ampersand", "*": "asterisk",
+            "(": "parenleft", ")": "parenright", "_": "underscore",
+            "<": "less", ">": "greater",
+        }
+        return special.get(k, f"U{ord(k):04X}")
+    return k
+
+
+def run_xdotool(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    if not shutil.which("xdotool"):
+        raise NativeFailure("MISSING_DEPENDENCY", "xdotool is required for X11 input dispatch")
+    return subprocess.run(
+        ["xdotool", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def xclip_get() -> tuple[bytes | None, bool]:
+    if not shutil.which("xclip"):
+        return None, False
+    try:
+        r = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-o"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=2.0,
+            check=False,
+        )
+        if r.returncode == 0:
+            return r.stdout, True
+        return b"", False
+    except Exception:
+        return None, False
+
+
+def xclip_set(data: bytes, mime: str | None = None) -> None:
+    if not shutil.which("xclip"):
+        raise NativeFailure("MISSING_DEPENDENCY", "xclip is required for clipboard paste")
+    cmd = ["xclip", "-selection", "clipboard", "-i"]
+    if mime:
+        cmd.extend(["-t", mime])
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert p.stdin is not None
+    p.stdin.write(data)
+    p.stdin.close()
+    try:
+        p.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class DesktopRegistry:
+    """Indexes installed .desktop applications and live Wnck X11 windows."""
+
+    def __init__(self) -> None:
+        self.screen = Wnck.Screen.get_default()
+        if self.screen is not None:
+            self.screen.force_update()
+            pump_glib(15)
+        self._desktop_apps: list[dict[str, Any]] = []
+        self._last_desktop_scan = 0.0
+        self._refresh_desktop_apps(force=True)
+
+    def _refresh_desktop_apps(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_desktop_scan) < 30.0:
+            return
+        self._last_desktop_scan = now
+        apps: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for info in Gio.AppInfo.get_all():
+            if not isinstance(info, Gio.DesktopAppInfo):
+                continue
+            if not info.should_show():
+                continue
+            app_id = info.get_id()
+            if not app_id or app_id in seen_ids:
+                continue
+            seen_ids.add(app_id)
+            name = info.get_display_name() or info.get_name() or app_id
+            exe = info.get_executable() or ""
+            exe_abs = shutil.which(exe) if exe and not os.path.isabs(exe) else (exe or None)
+            wm_class = info.get_startup_wm_class() or ""
+            icon_obj = info.get_icon()
+            icon_str = icon_obj.to_string() if icon_obj else None
+            apps.append(
+                {
+                    "desktop_id": app_id,
+                    "name": name,
+                    "exe": exe_abs,
+                    "exe_base": os.path.basename(exe_abs).lower() if exe_abs else "",
+                    "wm_class": wm_class.lower(),
+                    "icon": icon_str,
+                    "info": info,
+                }
+            )
+        self._desktop_apps = apps
+
+    def _wnck_windows(self) -> list[Any]:
+        if self.screen is None:
+            return []
+        pump_glib(64)
+        self.screen.force_update()
+        pump_glib(64)
+        out = []
+        for w in self.screen.get_windows_stacked():
+            wtype = w.get_window_type()
+            if wtype in (
+                Wnck.WindowType.DESKTOP,
+                Wnck.WindowType.DOCK,
+                Wnck.WindowType.SPLASHSCREEN,
+            ):
+                continue
+            out.append(w)
+        return out
+
+    def _match_desktop(self, app_name: str, wm_class: str, exe_path: str | None) -> dict[str, Any] | None:
+        self._refresh_desktop_apps()
+        wm_low = (wm_class or "").lower()
+        name_low = (app_name or "").lower()
+        exe_base = os.path.basename(exe_path).lower() if exe_path else ""
+        if wm_low:
+            for d in self._desktop_apps:
+                if d["wm_class"] and d["wm_class"] == wm_low:
+                    return d
+        for d in self._desktop_apps:
+            stem = d["desktop_id"].removesuffix(".desktop").lower()
+            wm_base = wm_low.split("_")[0] if "_" in wm_low else wm_low
+            if wm_low and (stem == wm_low or stem == wm_base or stem.endswith("." + wm_low) or wm_low.startswith(stem + "_")):
+                return d
+            if exe_base and (d["exe_base"] == exe_base or stem == exe_base):
+                return d
+        if name_low:
+            for d in self._desktop_apps:
+                if d["name"].lower() == name_low:
+                    return d
+        return None
+
+    def running_apps(self) -> list[dict[str, Any]]:
+        windows = self._wnck_windows()
+        groups: dict[str, dict[str, Any]] = {}
+        for w in windows:
+            pid = int(w.get_pid() or 0)
+            app = w.get_application()
+            w_app_name = (app.get_name() if app else None) or w.get_class_group_name() or w.get_name() or "Unknown"
+            wm_class = w.get_class_group_name() or w.get_class_instance_name() or ""
+            exe_path = read_proc_exe(pid) if pid > 0 else None
+            desk = self._match_desktop(w_app_name, wm_class, exe_path)
+            if desk:
+                key = desk["desktop_id"]
+                name = desk["name"]
+                bundle_id = desk["desktop_id"]
+                exe_final = exe_path or desk["exe"]
+                icon_spec = desk["icon"] or exe_final
+                info = desk["info"]
+            else:
+                ident = (wm_class or (os.path.basename(exe_path) if exe_path else "") or w_app_name).strip()
+                key = f"x11:{ident.lower()}"
+                name = w_app_name
+                bundle_id = ident
+                exe_final = exe_path
+                icon_spec = wm_class.lower() or exe_final
+                info = None
+
+            grp = groups.get(key)
+            if grp is None:
+                grp = {
+                    "id": key,
+                    "identity": bundle_id,
+                    "name": name,
+                    "bundleId": bundle_id,
+                    "isRunning": True,
+                    "pid": pid if pid > 0 else None,
+                    "pids": set([pid]) if pid > 0 else set(),
+                    "wm_classes": set([wm_class.lower()]) if wm_class else set(),
+                    "exe": exe_final,
+                    "icon": icon_spec,
+                    "info": info,
+                    "wnck_icon": w.get_icon(),
+                    "windows": [w],
+                }
+                groups[key] = grp
+            else:
+                if pid > 0:
+                    grp["pids"].add(pid)
+                    if grp["pid"] is None:
+                        grp["pid"] = pid
+                if wm_class:
+                    grp["wm_classes"].add(wm_class.lower())
+                grp["windows"].append(w)
+        return list(groups.values())
+
+    def all_apps(self) -> list[dict[str, Any]]:
+        self._refresh_desktop_apps()
+        running = self.running_apps()
+        running_by_id = {r["id"]: r for r in running}
+        out = list(running)
+        for d in self._desktop_apps:
+            if d["desktop_id"] in running_by_id:
+                continue
+            out.append(
+                {
+                    "id": d["desktop_id"],
+                    "identity": d["desktop_id"],
+                    "name": d["name"],
+                    "bundleId": d["desktop_id"],
+                    "isRunning": False,
+                    "pid": None,
+                    "pids": set(),
+                    "wm_classes": set([d["wm_class"]]) if d["wm_class"] else set(),
+                    "exe": d["exe"],
+                    "icon": d["icon"] or d["exe"],
+                    "info": d["info"],
+                    "wnck_icon": None,
+                    "windows": [],
+                }
+            )
+        return out
+
+    def find_app_by_selector(self, selector: str) -> dict[str, Any] | None:
+        sel = selector.strip()
+        if not sel:
+            return None
+        apps = self.all_apps()
+        if sel.isdigit():
+            target_pid = int(sel)
+            for a in apps:
+                if a["isRunning"] and (a["pid"] == target_pid or target_pid in a["pids"]):
+                    return a
+            for a in apps:
+                if a["isRunning"]:
+                    for p in list(a["pids"]):
+                        if target_pid in get_process_tree_pids(p):
+                            return a
+        sel_low = sel.lower()
+        for running_first in (True, False):
+            for a in apps:
+                if a["isRunning"] != running_first:
+                    continue
+                aid = a["id"].lower()
+                bid = (a.get("bundleId") or "").lower()
+                stem = aid.removesuffix(".desktop")
+                if sel_low in (aid, bid, stem, a["name"].lower()):
+                    return a
+                if sel_low in a["wm_classes"]:
+                    return a
+        for running_first in (True, False):
+            for a in apps:
+                if a["isRunning"] != running_first:
+                    continue
+                if sel_low in a["name"].lower() or sel_low in a["id"].lower():
+                    return a
+        return None
+
+    def windows_for_app(self, app_rec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+        all_w = self._wnck_windows()
+        active_w = self.screen.get_active_window() if self.screen else None
+        active_xid = f"0x{active_w.get_xid():x}" if active_w else None
+
+        target_pids: set[int] = set()
+        for p in app_rec.get("pids") or ():
+            target_pids.update(get_process_tree_pids(p))
+        target_wms: set[str] = set(app_rec.get("wm_classes") or ())
+        target_exe = app_rec.get("exe")
+        target_desk = app_rec.get("id") if str(app_rec.get("id", "")).endswith(".desktop") else None
+
+        matched: list[Any] = []
+        for w in all_w:
+            pid = int(w.get_pid() or 0)
+            wm = (w.get_class_group_name() or w.get_class_instance_name() or "").lower()
+            hit = False
+            if pid > 0 and pid in target_pids:
+                hit = True
+            elif wm and wm in target_wms:
+                hit = True
+            elif target_exe and pid > 0 and read_proc_exe(pid) == target_exe:
+                hit = True
+            elif target_desk:
+                w_app = w.get_application()
+                w_name = (w_app.get_name() if w_app else "") or wm
+                d = self._match_desktop(w_name, wm, read_proc_exe(pid) if pid > 0 else None)
+                if d and d["desktop_id"] == target_desk:
+                    hit = True
+            if hit:
+                matched.append(w)
+                if pid > 0:
+                    app_rec.setdefault("pids", set()).add(pid)
+                    if not app_rec.get("pid"):
+                        app_rec["pid"] = pid
+
+        matched.reverse()
+        active_ws = self.screen.get_active_workspace() if self.screen else None
+        results: list[dict[str, Any]] = []
+        by_id: dict[str, Any] = {}
+        focused_id: str | None = None
+        for w in matched:
+            xid = w.get_xid()
+            wid = f"0x{xid:x}"
+            x, y, width, height = w.get_geometry()
+            ws = w.get_workspace()
+            on_space = True if (ws is None or active_ws is None or ws == active_ws or w.is_pinned()) else False
+            on_screen = bool(not w.is_minimized() and on_space and width > 0 and height > 0)
+            if wid == active_xid:
+                focused_id = wid
+            results.append(
+                {
+                    "windowId": wid,
+                    "appName": app_rec["name"],
+                    "title": w.get_name() or app_rec["name"],
+                    "bounds": {
+                        "x": int(x),
+                        "y": int(y),
+                        "width": max(0, int(width)),
+                        "height": max(0, int(height)),
+                    },
+                    "isOnScreen": on_screen,
+                    "onCurrentSpace": on_space,
+                }
+            )
+            by_id[wid] = w
+        return results, by_id, focused_id
+
+
+def capture_window_png(wnck_win: Any, bounds: dict[str, int]) -> tuple[bytes, int, int]:
+    xid = wnck_win.get_xid()
+    display = Gdk.Display.get_default()
+    root = Gdk.get_default_root_window()
+    pixbuf = None
+
+    if display is not None:
+        try:
+            gdk_win = GdkX11.X11Window.foreign_new_for_display(display, xid)
+            if gdk_win is not None:
+                gw = gdk_win.get_width()
+                gh = gdk_win.get_height()
+                if gw > 0 and gh > 0:
+                    pb = Gdk.pixbuf_get_from_window(gdk_win, 0, 0, gw, gh)
+                    if pb is not None and pb.get_width() > 0 and pb.get_height() > 0:
+                        pixbuf = pb
+        except Exception:
+            pixbuf = None
+
+    if pixbuf is None and root is not None:
+        rw = root.get_width()
+        rh = root.get_height()
+        cx = max(0, min(int(bounds["x"]), rw - 1))
+        cy = max(0, min(int(bounds["y"]), rh - 1))
+        cw = max(1, min(int(bounds["width"]), rw - cx))
+        ch = max(1, min(int(bounds["height"]), rh - cy))
+        pixbuf = Gdk.pixbuf_get_from_window(root, cx, cy, cw, ch)
+
+    if pixbuf is None:
+        raise NativeFailure("CAPTURE_FAILED", f"Could not capture X11 window 0x{xid:x}")
+
+    pw = pixbuf.get_width()
+    ph = pixbuf.get_height()
+    ok, data = pixbuf.save_to_bufferv("png", [], [])
+    if not ok or not data:
+        raise NativeFailure("CAPTURE_FAILED", f"Failed to encode PNG for window 0x{xid:x}")
+    return bytes(data), int(pw), int(ph)
+
+
+class LinuxCuaServer:
+    def __init__(self) -> None:
+        self.registry = DesktopRegistry()
+        self.app_counter = 0
+        self.snap_counter = 0
+        self.handles: dict[str, dict[str, Any]] = {}
+        self.snapshots: dict[str, dict[str, Any]] = {}
+        self.last_tree_by_scope: dict[tuple[str, str | None], list[str]] = {}
+        self.held_keys: list[dict[str, Any]] = []
+        self.held_mouse: list[dict[str, Any]] = []
+        self.cancelled_ids: set[str] = set()
+
+    def _emit(self, obj: dict[str, Any]) -> None:
+        _PROTO_OUT.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+        _PROTO_OUT.flush()
+
+    def _get_handle(self, app_handle: str) -> dict[str, Any]:
+        rec = self.handles.get(app_handle)
+        if rec is None:
+            raise NativeFailure("INVALID_HANDLE", f"Unknown appHandle {app_handle!r}; call getApp first")
+        return rec
+
+    def _resolve_window(self, app_handle: str, window_id: str | None) -> tuple[dict[str, Any], Any, dict[str, int], list[dict[str, Any]], str | None]:
+        rec = self._get_handle(app_handle)
+        win_list, by_id, focused_id = self.registry.windows_for_app(rec)
+        if not win_list:
+            raise NativeFailure("WINDOW_NOT_FOUND", f"Application {rec['name']!r} has no open windows")
+        if window_id is not None:
+            if window_id not in by_id:
+                raise NativeFailure("WINDOW_NOT_FOUND", f"Window {window_id!r} not found for {rec['name']!r}")
+            w_info = next(x for x in win_list if x["windowId"] == window_id)
+            return w_info, by_id[window_id], w_info["bounds"], win_list, focused_id
+        chosen_id = focused_id if (focused_id and focused_id in by_id) else win_list[0]["windowId"]
+        w_info = next(x for x in win_list if x["windowId"] == chosen_id)
+        return w_info, by_id[chosen_id], w_info["bounds"], win_list, focused_id
+
+    def _permission_status(self) -> dict[str, Any]:
+        x11_ok = Gdk.Display.get_default() is not None
+        atspi_ok = False
+        try:
+            desk = Atspi.get_desktop(0)
+            atspi_ok = desk is not None
+        except Exception:
+            atspi_ok = False
+        ppid = os.getppid()
+        parent_exe = read_proc_exe(ppid) or "/usr/bin/node"
+        parent_name = read_proc_comm(ppid) or "node"
+        wm_name = None
+        if self.registry.screen is not None:
+            try:
+                wm_name = self.registry.screen.get_window_manager_name()
+            except Exception:
+                wm_name = None
+        desktop_env = os.environ.get("XDG_CURRENT_DESKTOP") or wm_name or "X11"
+        wm_path = shutil.which((wm_name or "").lower()) or "/usr/bin/Xorg"
+        launch_icon = resolve_icon_data_url("preferences-desktop-display")
+        launch_app: dict[str, Any] = {
+            "name": f"Linux Desktop ({desktop_env} / X11 + AT-SPI)",
+            "path": wm_path,
+        }
+        if launch_icon:
+            launch_app["icon"] = launch_icon
+        return {
+            "platform": "darwin",
+            "accessibility": bool(atspi_ok or x11_ok),
+            "screenRecording": bool(x11_ok),
+            "helper": {
+                "pid": os.getpid(),
+                "name": "dsh-cua-linux-helper",
+                "path": HELPER_PATH,
+            },
+            "parent": {
+                "pid": ppid if ppid > 0 else 1,
+                "name": parent_name,
+                "path": parent_exe,
+            },
+            "launchApplication": launch_app,
+        }
+
+    def _find_atspi_app(self, rec: dict[str, Any]) -> Any | None:
+        try:
+            desktop = Atspi.get_desktop(0)
+            if desktop is None:
+                return None
+            target_pids: set[int] = set()
+            for p in rec.get("pids") or ():
+                target_pids.update(get_process_tree_pids(p))
+            name_low = rec["name"].lower()
+            wms = rec.get("wm_classes") or set()
+            fallback = None
+            n = desktop.get_child_count()
+            for i in range(n):
+                child = desktop.get_child_at_index(i)
+                if child is None:
+                    continue
+                try:
+                    cpid = child.get_process_id()
+                    if cpid > 0 and cpid in target_pids:
+                        return child
+                    cname = (child.get_name() or "").lower()
+                    if cname and (cname == name_low or cname in wms or name_low in cname):
+                        fallback = child
+                except Exception:
+                    continue
+            return fallback
+        except Exception:
+            return None
+
+    def _walk_atspi(
+        self,
+        root: Any,
+        *,
+        max_elements: int,
+        max_depth: int,
+        details: bool,
+        include_menus: bool,
+        budget_s: float = 4.0,
+    ) -> tuple[str, dict[str, dict[str, Any]], bool, bool]:
+        lines: list[str] = []
+        elements: dict[str, dict[str, Any]] = {}
+        counter = 0
+        elem_limit_hit = False
+        depth_limit_hit = False
+        time_limit_hit = False
+        unreadable = False
+        deadline = time.monotonic() + budget_s
+
+        def visit(node: Any, depth: int, indent_level: int) -> None:
+            nonlocal counter, elem_limit_hit, depth_limit_hit, time_limit_hit, unreadable
+            if counter >= max_elements:
+                elem_limit_hit = True
+                return
+            if time.monotonic() > deadline:
+                time_limit_hit = True
+                return
+            if depth > max_depth:
+                depth_limit_hit = True
+                return
+            try:
+                raw_role = (node.get_role_name() or "unknown").lower()
+            except Exception:
+                unreadable = True
+                return
+
+            ax_role = ATSPI_TO_AX_ROLE.get(raw_role, "AXGroup")
+            try:
+                title = (node.get_name() or "").strip() or None
+            except Exception:
+                title = None
+            try:
+                desc = (node.get_description() or "").strip() or None
+            except Exception:
+                desc = None
+
+            enabled = True
+            focused = False
+            selected: bool | None = None
+            expanded: bool | None = None
+            editable = False
+            showing = True
+            try:
+                ss = node.get_state_set()
+                if ss is not None:
+                    if not ss.contains(Atspi.StateType.ENABLED) and not ss.contains(Atspi.StateType.SENSITIVE):
+                        enabled = False
+                    focused = bool(ss.contains(Atspi.StateType.FOCUSED))
+                    if ss.contains(Atspi.StateType.SELECTED) or ss.contains(Atspi.StateType.CHECKED):
+                        selected = True
+                    elif ss.contains(Atspi.StateType.SELECTABLE) or ss.contains(Atspi.StateType.CHECKABLE):
+                        selected = False
+                    if ss.contains(Atspi.StateType.EXPANDABLE):
+                        expanded = bool(ss.contains(Atspi.StateType.EXPANDED))
+                    editable = bool(ss.contains(Atspi.StateType.EDITABLE))
+                    if ax_role == "AXTextArea" and ss.contains(Atspi.StateType.SINGLE_LINE):
+                        ax_role = "AXTextField"
+                    if not ss.contains(Atspi.StateType.VISIBLE) and not ss.contains(Atspi.StateType.SHOWING):
+                        showing = False
+            except Exception:
+                pass
+
+            bounds: dict[str, int] | None = None
+            try:
+                ci = node.get_component_iface()
+                if ci is not None:
+                    ext = ci.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width > 0 and ext.height > 0:
+                        bounds = {
+                            "x": int(ext.x),
+                            "y": int(ext.y),
+                            "width": int(ext.width),
+                            "height": int(ext.height),
+                        }
+            except Exception:
+                pass
+
+            if not showing and ax_role not in ("AXApplication", "AXWindow"):
+                return
+            if ax_role == "AXMenu" and not include_menus and not title and bounds is None:
+                return
+
+            value: str | None = None
+            selected_text: str | None = None
+            try:
+                ti = node.get_text_iface()
+                if ti is not None:
+                    cc = Atspi.Text.get_character_count(ti)
+                    if 0 < cc <= 4096:
+                        txt = Atspi.Text.get_text(ti, 0, min(cc, 512))
+                        if txt:
+                            value = txt
+                    elif cc == 0 and ax_role in VALUE_ROLES:
+                        value = ""
+                    if Atspi.Text.get_n_selections(ti) > 0:
+                        sel = Atspi.Text.get_selection(ti, 0)
+                        if sel and sel.end_offset > sel.start_offset:
+                            selected_text = Atspi.Text.get_text(ti, sel.start_offset, min(sel.end_offset, sel.start_offset + 256))
+            except Exception:
+                pass
+
+            if value is None:
+                try:
+                    vi = node.get_value_iface()
+                    if vi is not None:
+                        value = str(vi.get_current_value())
+                except Exception:
+                    pass
+
+            actions: list[str] = []
+            try:
+                ai = node.get_action_iface()
+                if ai is not None:
+                    na = ai.get_n_actions()
+                    for idx in range(min(na, 12)):
+                        an = ai.get_action_name(idx)
+                        if an:
+                            actions.append(an)
+            except Exception:
+                pass
+
+            has_meaning = bool(title or value or desc or not enabled or selected is True or focused or expanded is not None)
+            value_writable = editable or (ax_role in ("AXSlider", "AXCheckBox", "AXRadioButton") and enabled)
+            addressable = enabled and (
+                bool(actions)
+                or value_writable
+                or ax_role in (
+                    "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton",
+                    "AXComboBox", "AXMenuItem", "AXLink", "AXTab", "AXRow",
+                )
+            )
+            transparent = (ax_role in ("AXGroup", "AXScrollArea")) and not has_meaning and not addressable
+            omitted = transparent or (not addressable and not has_meaning and ax_role not in ("AXWindow", "AXSheet", "AXMenuBar"))
+
+            next_indent = indent_level
+            if not omitted:
+                eid: str | None = None
+                if addressable or details or bounds is not None:
+                    counter += 1
+                    eid = str(counter)
+                    elements[eid] = {
+                        "accessible": node,
+                        "role": ax_role,
+                        "bounds": bounds,
+                        "actions": actions,
+                        "title": title,
+                    }
+                prefix = ("  " * indent_level) + "- " + (f"[{eid}] " if eid else "")
+                parts = [ax_role]
+                if not enabled:
+                    parts.append("disabled")
+                if focused:
+                    parts.append("focused")
+                if expanded is not None:
+                    parts.append(f"expanded={'true' if expanded else 'false'}")
+                if selected is True:
+                    parts.append("selected")
+                elif details and selected is False:
+                    parts.append("selected=false")
+                if ax_role in VALUE_ROLES:
+                    parts.append(f"valueWritable={'true' if value_writable else 'false'}")
+                if title:
+                    parts.append(json.dumps(title, ensure_ascii=False))
+                if value is not None:
+                    if value == "" and ax_role in VALUE_ROLES:
+                        parts.append('value=""')
+                    elif value != title:
+                        parts.append(f"= {json.dumps(value, ensure_ascii=False)}")
+                if desc and desc != title:
+                    parts.append(f"description={json.dumps(desc, ensure_ascii=False)}")
+                if selected_text:
+                    parts.append(f"selectedText={json.dumps(selected_text, ensure_ascii=False)}")
+                if actions:
+                    shown = actions if details else [a for a in actions if a.lower() not in ("click", "press", "activate")]
+                    if shown:
+                        parts.append("actions=[" + ",".join(json.dumps(a) for a in shown) + "]")
+                if details and eid and bounds:
+                    parts.append(f"bounds=[{bounds['x']},{bounds['y']},{bounds['width']},{bounds['height']}]")
+                lines.append(prefix + " ".join(parts))
+                next_indent = indent_level + 1
+
+            if ax_role == "AXMenu" and not include_menus:
+                return
+
+            try:
+                nc = node.get_child_count()
+            except Exception:
+                unreadable = True
+                return
+
+            for idx in range(nc):
+                if counter >= max_elements:
+                    elem_limit_hit = True
+                    break
+                if time.monotonic() > deadline:
+                    time_limit_hit = True
+                    break
+                try:
+                    ch = node.get_child_at_index(idx)
+                except Exception:
+                    unreadable = True
+                    continue
+                if ch is not None:
+                    visit(ch, depth + 1, next_indent)
+
+        visit(root, 0, 0)
+        truncated = elem_limit_hit or depth_limit_hit or time_limit_hit
+        if truncated:
+            lim = []
+            if elem_limit_hit:
+                lim.append(f"maxElements={max_elements}")
+            if depth_limit_hit:
+                lim.append(f"maxDepth={max_depth}")
+            if time_limit_hit:
+                lim.append(f"timeBudget={budget_s:.0f}s")
+            lines.append(f"Accessibility tree truncated ({', '.join(lim)}). Select a narrower window or increase these provider limits before reading again.")
+        return "\n".join(lines), elements, truncated, unreadable
+
+    def _get_snapshot_element(self, app_handle: str, snapshot_id: str, element_id: str) -> dict[str, Any]:
+        snap = self.snapshots.get(snapshot_id)
+        if snap is None or snap["appHandle"] != app_handle:
+            raise NativeFailure("STALE_SNAPSHOT", f"Unknown or stale snapshotId {snapshot_id!r}; call getState first")
+        el = snap["elements"].get(element_id)
+        if el is None:
+            raise NativeFailure("ELEMENT_NOT_FOUND", f"Element {element_id!r} not in snapshot {snapshot_id!r}")
+        return el
+
+    def _element_screen_center(self, el: dict[str, Any]) -> tuple[int, int]:
+        node = el.get("accessible")
+        if node is not None:
+            try:
+                ci = node.get_component_iface()
+                if ci is not None:
+                    ext = ci.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width > 0 and ext.height > 0:
+                        return int(ext.x + ext.width / 2), int(ext.y + ext.height / 2)
+            except Exception:
+                pass
+        b = el.get("bounds")
+        if b and b["width"] > 0 and b["height"] > 0:
+            return int(b["x"] + b["width"] / 2), int(b["y"] + b["height"] / 2)
+        raise NativeFailure("NO_ELEMENT_BOUNDS", "Target element has no screen bounds; use window coordinates instead")
+
+    def _resolve_target_xy(self, params: dict[str, Any]) -> tuple[int, int, str | None]:
+        app_handle = params["appHandle"]
+        if "elementId" in params:
+            el = self._get_snapshot_element(app_handle, params["snapshotId"], params["elementId"])
+            gx, gy = self._element_screen_center(el)
+            return gx, gy, params.get("windowId")
+        w_info, _, bounds, _, _ = self._resolve_window(app_handle, params.get("windowId"))
+        gx = int(round(bounds["x"] + float(params["x"])))
+        gy = int(round(bounds["y"] + float(params["y"])))
+        return gx, gy, w_info["windowId"]
+
+    def _activate_window(self, wnck_win: Any) -> bool:
+        prev = self.registry.screen.get_active_window() if self.registry.screen else None
+        prev_xid = prev.get_xid() if prev else None
+        xid = wnck_win.get_xid()
+        if wnck_win.is_minimized():
+            wnck_win.unminimize(int(time.time()))
+        run_xdotool("windowactivate", str(xid))
+        time.sleep(0.03)
+        pump_glib(8)
+        return prev_xid != xid
+
+    def _press_modifiers(self, mods: list[str] | None) -> list[str]:
+        held: list[str] = []
+        for m in mods or ():
+            sym = MODIFIER_MAP.get(m.lower())
+            if sym:
+                run_xdotool("keydown", sym)
+                held.append(sym)
+        return held
+
+    def _release_modifiers(self, held: list[str]) -> None:
+        for sym in reversed(held):
+            run_xdotool("keyup", sym)
+
+    def release_all_held_inputs(self) -> list[dict[str, Any]]:
+        released: list[dict[str, Any]] = []
+        for item in reversed(self.held_mouse):
+            btn = MOUSE_BTN_MAP.get(item["button"], "1")
+            run_xdotool("mouseup", btn)
+            released.append(item)
+        self.held_mouse.clear()
+        for item in reversed(self.held_keys):
+            run_xdotool("keyup", map_key(item["key"]))
+            released.append(item)
+        self.held_keys.clear()
+        return released
+
+    def dispatch(self, req_id: str, method: str, params: dict[str, Any]) -> Any:
+        if method in ("permissionStatus", "requestPermission", "openPermissionSettings"):
+            return self._permission_status()
+
+        if method == "applicationIcons":
+            paths = params.get("paths") or []
+            out: dict[str, str] = {}
+            for p in paths:
+                url = resolve_icon_data_url(str(p))
+                if url:
+                    out[str(p)] = url
+            return out
+
+        if method == "getHeldInputs":
+            return list(self.held_mouse) + list(self.held_keys)
+
+        if method == "releaseHeldInputs":
+            return self.release_all_held_inputs()
+
+        if method == "getCapabilities":
+            perm = self._permission_status()
+            return {
+                "platform": "linux",
+                "permissions": {
+                    "accessibility": perm["accessibility"],
+                    "screenRecording": perm["screenRecording"],
+                },
+                "appLevelAccessibility": True,
+                "systemInput": True,
+                "keyboard": ["app", "window"],
+                "sessionLocked": False,
+                "methods": [
+                    "activate", "click", "drag", "findApps", "getActionSchema", "getApp",
+                    "getCapabilities", "getState", "invoke", "launchApp", "listActions",
+                    "listApps", "listWindows", "mouseMove", "paste", "performAction",
+                    "pressKey", "screenshot", "scroll", "selectText", "sendKeyEvent",
+                    "setValue", "show", "toggleMouse", "typeText",
+                ],
+                "coordinateSpace": "screenshot-pixels",
+                "browser": False,
+            }
+
+        if method == "listApps":
+            rows = []
+            for a in self.registry.running_apps():
+                row: dict[str, Any] = {
+                    "id": a["id"],
+                    "identity": a["identity"],
+                    "name": a["name"],
+                    "bundleId": a["bundleId"],
+                    "isRunning": True,
+                }
+                if a.get("pid") and a["pid"] > 0:
+                    row["pid"] = int(a["pid"])
+                rows.append(row)
+            return rows
+
+        if method == "findApps":
+            query = params.get("query")
+            limit = int(params.get("maxAppMatches", 50))
+            q_low = query.strip().lower() if isinstance(query, str) and query.strip() else None
+            rows = []
+            for a in self.registry.all_apps():
+                if q_low and (q_low not in a["name"].lower() and q_low not in a["id"].lower()):
+                    continue
+                row: dict[str, Any] = {
+                    "id": a["id"],
+                    "identity": a["identity"],
+                    "name": a["name"],
+                    "bundleId": a["bundleId"],
+                    "isRunning": bool(a["isRunning"]),
+                }
+                if a["isRunning"] and a.get("pid") and a["pid"] > 0:
+                    row["pid"] = int(a["pid"])
+                rows.append(row)
+                if len(rows) >= limit:
+                    break
+            return rows
+
+        if method == "getApp":
+            selector = str(params["selector"])
+            found = self.registry.find_app_by_selector(selector)
+            if found is None:
+                raise NativeFailure("APP_NOT_FOUND", f"No Linux desktop application matched selector {selector!r}")
+            self.app_counter += 1
+            handle = f"app-{self.app_counter}"
+            rec = dict(found)
+            rec["pids"] = set(found.get("pids") or ())
+            rec["wm_classes"] = set(found.get("wm_classes") or ())
+            self.handles[handle] = rec
+
+            canonical_key = rec["id"] if str(rec["id"]).endswith(".desktop") else (rec.get("exe") or rec["id"])
+            auth_id = sha256_hex(f"linux:{canonical_key}")
+            attrs: dict[str, list[str]] = {}
+            if str(rec["id"]).endswith(".desktop"):
+                attrs["linux.desktopId"] = [rec["id"]]
+            if rec.get("exe"):
+                attrs["linux.exe"] = [rec["exe"]]
+            auth: dict[str, Any] = {"id": auth_id, "name": rec["name"]}
+            if rec.get("exe"):
+                auth["executablePath"] = rec["exe"]
+            if rec.get("icon"):
+                auth["iconPath"] = rec["icon"]
+            if attrs:
+                auth["attributes"] = attrs
+
+            icon_url = resolve_icon_data_url(rec.get("icon") or rec.get("exe"), rec.get("wnck_icon"))
+            res: dict[str, Any] = {
+                "appHandle": handle,
+                "name": rec["name"],
+                "bundleId": rec["bundleId"],
+                "running": bool(rec["isRunning"]),
+                "authorization": auth,
+            }
+            if icon_url:
+                res["applicationIcon"] = icon_url
+            return res
+
+        if method == "launchApp":
+            app_handle = str(params["appHandle"])
+            rec = self._get_handle(app_handle)
+            win_list, _, _ = self.registry.windows_for_app(rec)
+            if win_list:
+                rec["isRunning"] = True
+                return {"appHandle": app_handle, "name": rec["name"], "bundleId": rec["bundleId"], "running": True}
+            launched = False
+            info = rec.get("info")
+            if isinstance(info, Gio.DesktopAppInfo):
+                try:
+                    info.launch([], None)
+                    launched = True
+                except Exception:
+                    pass
+            if not launched and str(rec["id"]).endswith(".desktop") and shutil.which("gtk-launch"):
+                try:
+                    subprocess.Popen(
+                        ["gtk-launch", rec["id"]],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    launched = True
+                except Exception:
+                    pass
+            if not launched and rec.get("exe"):
+                subprocess.Popen(
+                    [rec["exe"]],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                launched = True
+            if not launched:
+                raise NativeFailure("LAUNCH_FAILED", f"Could not launch application {rec['name']!r}")
+
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                win_list, _, _ = self.registry.windows_for_app(rec)
+                if win_list:
+                    rec["isRunning"] = True
+                    break
+                time.sleep(0.2)
+            rec["isRunning"] = True
+            return {"appHandle": app_handle, "name": rec["name"], "bundleId": rec["bundleId"], "running": True}
+
+        if method == "listWindows":
+            rec = self._get_handle(str(params["appHandle"]))
+            win_list, _, _ = self.registry.windows_for_app(rec)
+            return win_list
+
+        if method == "activate":
+            w_info, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), None)
+            changed = self._activate_window(wnck_win)
+            return {"dispatched": True, "foregroundChanged": changed, "windowId": w_info["windowId"]}
+
+        if method == "show":
+            w_info, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), params.get("windowId"))
+            changed = self._activate_window(wnck_win)
+            return {"dispatched": True, "windowId": w_info["windowId"], "foregroundChanged": changed}
+
+        if method == "screenshot":
+            w_info, wnck_win, bounds, _, _ = self._resolve_window(str(params["appHandle"]), str(params["windowId"]))
+            png_bytes, pw, ph = capture_window_png(wnck_win, bounds)
+            return {
+                "mimeType": "image/png",
+                "data": base64.b64encode(png_bytes).decode("ascii"),
+                "pixelWidth": pw,
+                "pixelHeight": ph,
+                "windowId": w_info["windowId"],
+                "bounds": {
+                    "x": bounds["x"],
+                    "y": bounds["y"],
+                    "width": max(1, bounds["width"]),
+                    "height": max(1, bounds["height"]),
+                },
+                "coordinateSpace": "window-pixels",
+            }
+
+        if method == "getState":
+            app_handle = str(params["appHandle"])
+            rec = self._get_handle(app_handle)
+            req_wid = params.get("windowId")
+            win_list, _, focused_id = self.registry.windows_for_app(rec)
+            target_wid = req_wid if req_wid else (focused_id if focused_id else (win_list[0]["windowId"] if win_list else None))
+            target_title = next((w["title"] for w in win_list if w["windowId"] == target_wid), None)
+
+            max_elements = int(params.get("maxElements", 5000))
+            max_depth = int(params.get("maxDepth", 50))
+            details = bool(params.get("details", False))
+            include_menus = bool(params.get("includeMenus", False))
+            show_diff = bool(params.get("showDiff", False))
+
+            atspi_app = self._find_atspi_app(rec)
+            root_node = atspi_app
+            if atspi_app is not None and target_title:
+                try:
+                    nc = atspi_app.get_child_count()
+                    for i in range(nc):
+                        ch = atspi_app.get_child_at_index(i)
+                        if ch is not None and (ch.get_name() or "") == target_title:
+                            root_node = ch
+                            break
+                except Exception:
+                    pass
+
+            if root_node is not None:
+                tree, elements, truncated, unreadable = self._walk_atspi(
+                    root_node,
+                    max_elements=max_elements,
+                    max_depth=max_depth,
+                    details=details,
+                    include_menus=include_menus,
+                )
+            else:
+                header = f'- AXWindow {json.dumps(target_title or rec["name"])}'
+                tree = f"{header}\n  (No AT-SPI accessibility children reported; use screenshot + coordinates)"
+                elements, truncated, unreadable = {}, False, False
+
+            self.snap_counter += 1
+            snap_id = f"snap-{self.snap_counter}"
+            self.snapshots[snap_id] = {
+                "appHandle": app_handle,
+                "windowId": target_wid,
+                "elements": elements,
+            }
+            if len(self.snapshots) > 20:
+                oldest = next(iter(self.snapshots))
+                del self.snapshots[oldest]
+
+            scope_key = (app_handle, target_wid)
+            cur_lines = tree.splitlines()
+            out_tree = tree
+            if show_diff and scope_key in self.last_tree_by_scope and not truncated:
+                prev_lines = self.last_tree_by_scope[scope_key]
+                diff = list(difflib.unified_diff(prev_lines, cur_lines, lineterm="", n=1))
+                out_tree = "\n".join(diff) if diff else "(no changes)"
+            self.last_tree_by_scope[scope_key] = cur_lines
+
+            return {
+                "appHandle": app_handle,
+                "windowId": target_wid,
+                "focusedWindowId": focused_id,
+                "snapshotId": snap_id,
+                "tree": out_tree,
+                "windows": win_list,
+                "truncated": truncated,
+                "hasUnreadableElements": unreadable,
+            }
+
+        if method == "listActions":
+            el = self._get_snapshot_element(str(params["appHandle"]), str(params["snapshotId"]), str(params["elementId"]))
+            acts = list(el.get("actions") or [])
+            if not acts and el.get("role") in ("AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXLink", "AXTab"):
+                acts = ["AXPress"]
+            return acts
+
+        if method == "getActionSchema":
+            self._get_snapshot_element(str(params["appHandle"]), str(params["snapshotId"]), str(params["elementId"]))
+            return {
+                "type": "object",
+                "properties": {"argument": {}},
+                "required": [],
+                "additionalProperties": False,
+            }
+
+        if method in ("invoke", "performAction"):
+            el = self._get_snapshot_element(str(params["appHandle"]), str(params["snapshotId"]), str(params["elementId"]))
+            node = el.get("accessible")
+            req_action = str(params.get("action") or "").lower()
+            dispatched = False
+            if node is not None:
+                try:
+                    ai = node.get_action_iface()
+                    if ai is not None and ai.get_n_actions() > 0:
+                        chosen = 0
+                        if req_action:
+                            for idx in range(ai.get_n_actions()):
+                                an = (ai.get_action_name(idx) or "").lower()
+                                if an == req_action or req_action.removeprefix("ax") == an:
+                                    chosen = idx
+                                    break
+                        dispatched = bool(ai.do_action(chosen))
+                except Exception:
+                    dispatched = False
+            if not dispatched:
+                gx, gy = self._element_screen_center(el)
+                run_xdotool("mousemove", str(gx), str(gy), "click", "1")
+                dispatched = True
+            return {"dispatched": dispatched}
+
+        if method == "setValue":
+            el = self._get_snapshot_element(str(params["appHandle"]), str(params["snapshotId"]), str(params["elementId"]))
+            node = el.get("accessible")
+            val = params.get("value")
+            dispatched = False
+            if node is not None:
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    try:
+                        vi = node.get_value_iface()
+                        if vi is not None:
+                            dispatched = bool(vi.set_current_value(float(val)))
+                    except Exception:
+                        pass
+                if not dispatched:
+                    try:
+                        eti = node.get_editable_text_iface()
+                        if eti is not None:
+                            dispatched = bool(Atspi.EditableText.set_text_contents(eti, "" if val is None else str(val)))
+                    except Exception:
+                        pass
+            if not dispatched:
+                gx, gy = self._element_screen_center(el)
+                run_xdotool("mousemove", str(gx), str(gy), "click", "1")
+                time.sleep(0.05)
+                run_xdotool("key", "--clearmodifiers", "ctrl+a")
+                text_str = "" if val is None else str(val)
+                if text_str:
+                    run_xdotool("type", "--clearmodifiers", "--delay", "2", "--", text_str)
+                else:
+                    run_xdotool("key", "--clearmodifiers", "BackSpace")
+                dispatched = True
+            return {"dispatched": dispatched}
+
+        if method == "selectText":
+            el = self._get_snapshot_element(str(params["appHandle"]), str(params["snapshotId"]), str(params["elementId"]))
+            node = el.get("accessible")
+            needle = str(params["text"])
+            sel_type = str(params.get("selectionType") or "text")
+            dispatched = False
+            if node is not None:
+                try:
+                    ti = node.get_text_iface()
+                    if ti is not None:
+                        full = Atspi.Text.get_text(ti, 0, Atspi.Text.get_character_count(ti))
+                        idx = full.find(needle)
+                        if idx >= 0:
+                            if sel_type == "cursor_before":
+                                dispatched = bool(Atspi.Text.set_caret_offset(ti, idx))
+                            elif sel_type == "cursor_after":
+                                dispatched = bool(Atspi.Text.set_caret_offset(ti, idx + len(needle)))
+                            else:
+                                dispatched = bool(Atspi.Text.set_selection(ti, 0, idx, idx + len(needle)))
+                except Exception:
+                    dispatched = False
+            return {"dispatched": dispatched}
+
+        if method == "mouseMove":
+            gx, gy, _ = self._resolve_target_xy(params)
+            run_xdotool("mousemove", str(gx), str(gy))
+            return {"dispatched": True, "hoverRoute": "system-pointer", "systemPointerMoved": True}
+
+        if method == "toggleMouse":
+            w_info, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), str(params["windowId"]))
+            btn_name = str(params["mouseButton"])
+            btn = MOUSE_BTN_MAP[btn_name]
+            direction = str(params["direction"])
+            if direction == "down":
+                self._activate_window(wnck_win)
+                run_xdotool("mousedown", btn)
+                self.held_mouse.append(
+                    {
+                        "kind": "mouse",
+                        "appHandle": str(params["appHandle"]),
+                        "windowId": w_info["windowId"],
+                        "button": btn_name,
+                        "mode": "system",
+                    }
+                )
+            else:
+                run_xdotool("mouseup", btn)
+                self.held_mouse = [
+                    m for m in self.held_mouse
+                    if not (m["button"] == btn_name and m["appHandle"] == str(params["appHandle"]))
+                ]
+            return {"dispatched": True}
+
+        if method == "click":
+            app_handle = str(params["appHandle"])
+            gx, gy, wid = self._resolve_target_xy(params)
+            _, wnck_win, _, _, _ = self._resolve_window(app_handle, wid)
+            fg_changed = self._activate_window(wnck_win)
+            btn = MOUSE_BTN_MAP[str(params.get("mouseButton") or "left")]
+            count = int(params.get("clickCount") or 1)
+            hold_ms = int(params.get("holdMs") or 0)
+            held = self._press_modifiers(params.get("modifiers"))
+            try:
+                run_xdotool("mousemove", str(gx), str(gy))
+                if hold_ms > 0:
+                    for _ in range(count):
+                        run_xdotool("mousedown", btn)
+                        time.sleep(hold_ms / 1000.0)
+                        run_xdotool("mouseup", btn)
+                else:
+                    run_xdotool("click", "--repeat", str(count), "--delay", "60", btn)
+            finally:
+                self._release_modifiers(held)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "drag":
+            app_handle = str(params["appHandle"])
+            _, wnck_win, bounds, _, _ = self._resolve_window(app_handle, str(params["windowId"]))
+            fg_changed = self._activate_window(wnck_win)
+            fx = int(round(bounds["x"] + float(params["fromX"])))
+            fy = int(round(bounds["y"] + float(params["fromY"])))
+            tx = int(round(bounds["x"] + float(params["toX"])))
+            ty = int(round(bounds["y"] + float(params["toY"])))
+            btn = MOUSE_BTN_MAP[str(params.get("mouseButton") or "left")]
+            steps = max(2, min(60, int(params.get("steps") or 15)))
+            dur_s = max(0.05, min(5.0, float(params.get("durationMs") or 250) / 1000.0))
+            held = self._press_modifiers(params.get("modifiers"))
+            try:
+                run_xdotool("mousemove", str(fx), str(fy))
+                run_xdotool("mousedown", btn)
+                for i in range(1, steps + 1):
+                    ix = int(round(fx + (tx - fx) * i / steps))
+                    iy = int(round(fy + (ty - fy) * i / steps))
+                    run_xdotool("mousemove", str(ix), str(iy))
+                    time.sleep(dur_s / steps)
+                run_xdotool("mouseup", btn)
+            finally:
+                self._release_modifiers(held)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "scroll":
+            app_handle = str(params["appHandle"])
+            gx, gy, wid = self._resolve_target_xy(params)
+            _, wnck_win, _, _, _ = self._resolve_window(app_handle, wid)
+            fg_changed = self._activate_window(wnck_win)
+            run_xdotool("mousemove", str(gx), str(gy))
+            dy = int(params.get("deltaLinesY") or 0)
+            dx = int(params.get("deltaLinesX") or 0)
+            if dy != 0:
+                b = "4" if dy > 0 else "5"
+                run_xdotool("click", "--repeat", str(abs(dy)), "--delay", "25", b)
+            if dx != 0:
+                b = "6" if dx > 0 else "7"
+                run_xdotool("click", "--repeat", str(abs(dx)), "--delay", "25", b)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "typeText":
+            _, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), params.get("windowId"))
+            fg_changed = self._activate_window(wnck_win)
+            text = str(params["text"])
+            if text:
+                run_xdotool("type", "--clearmodifiers", "--delay", "2", "--", text)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "paste":
+            _, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), params.get("windowId"))
+            fg_changed = self._activate_window(wnck_win)
+            text = str(params["text"])
+            fmt = str(params.get("format") or "text")
+            max_bytes = int(params.get("maxClipboardBytes") or (1024 * 1024))
+            raw = text.encode("utf-8")
+            if len(raw) > max_bytes:
+                raise NativeFailure("CLIPBOARD_LIMIT", f"Paste payload exceeds {max_bytes} bytes")
+            prev_data, had_prev = xclip_get()
+            mime = "text/html" if fmt == "html" else "text/plain;charset=utf-8"
+            xclip_set(raw, mime)
+            time.sleep(0.05)
+            run_xdotool("key", "--clearmodifiers", "ctrl+v")
+            time.sleep(0.15)
+            if had_prev and prev_data is not None:
+                xclip_set(prev_data)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "pressKey":
+            _, wnck_win, _, _, _ = self._resolve_window(str(params["appHandle"]), params.get("windowId"))
+            fg_changed = self._activate_window(wnck_win)
+            sym = map_key(str(params["key"]))
+            mods = [MODIFIER_MAP[m.lower()] for m in (params.get("modifiers") or []) if m.lower() in MODIFIER_MAP]
+            combo = "+".join([*mods, sym]) if mods else sym
+            run_xdotool("key", "--clearmodifiers", combo)
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        if method == "sendKeyEvent":
+            app_handle = str(params["appHandle"])
+            _, wnck_win, _, _, _ = self._resolve_window(app_handle, params.get("windowId"))
+            fg_changed = self._activate_window(wnck_win)
+            key_str = str(params["key"])
+            sym = map_key(key_str)
+            direction = str(params["direction"])
+            if direction == "down":
+                run_xdotool("keydown", sym)
+                entry: dict[str, Any] = {"kind": "key", "appHandle": app_handle, "key": key_str, "mode": "system"}
+                if params.get("windowId"):
+                    entry["windowId"] = str(params["windowId"])
+                self.held_keys.append(entry)
+            else:
+                run_xdotool("keyup", sym)
+                self.held_keys = [
+                    k for k in self.held_keys if not (k["key"] == key_str and k["appHandle"] == app_handle)
+                ]
+            return {"dispatched": True, "foregroundChanged": fg_changed}
+
+        raise NativeFailure("UNKNOWN_METHOD", f"Unsupported CUA method: {method!r}")
+
+    def run_forever(self) -> None:
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception as exc:
+                    sys.stderr.write(f"[dsh-cua-linux-helper] bad json: {exc}\n")
+                    continue
+                if msg.get("type") == "cancel":
+                    cid = msg.get("id")
+                    if isinstance(cid, str):
+                        self.cancelled_ids.add(cid)
+                    continue
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                if not isinstance(req_id, str) or not isinstance(method, str):
+                    continue
+                try:
+                    result = self.dispatch(req_id, method, params)
+                    self._emit({"id": req_id, "result": result})
+                except NativeFailure as nf:
+                    self._emit({"id": req_id, "error": {"code": nf.code, "message": nf.message}})
+                except Exception as exc:
+                    sys.stderr.write(f"[dsh-cua-linux-helper] error in {method}: {exc!r}\n")
+                    self._emit({"id": req_id, "error": {"code": "NATIVE_ERROR", "message": str(exc)}})
+        finally:
+            try:
+                self.release_all_held_inputs()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    LinuxCuaServer().run_forever()

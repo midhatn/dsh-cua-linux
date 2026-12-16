@@ -1,0 +1,55 @@
+{
+  "name": "dsh-cua-linux",
+  "version": "0.1.0",
+  "description": "Native Linux X11 + AT-SPI2 Computer Use provider for DeepSeek Harness (@deepseek-ai/dsh-cua) with full Plugins UI, permissions, app icons, accessibility trees, and window screenshots",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs"
+  },
+  "bin": {
+    "dsh-cua-linux-helper": "./bin/dsh-cua-linux-helper"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "examples/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/protocol.test.mjs",
+    "check": "python3 bin/dsh-cua-linux-helper --check"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "computer-use",
+    "cua",
+    "linux",
+    "x11",
+    "at-spi",
+    "cordis"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/midhatn/dsh-cua-linux.git"
+  },
+  "bugs": {
+    "url": "https://github.com/midhatn/dsh-cua-linux/issues"
+  },
+  "homepage": "https://github.com/midhatn/dsh-cua-linux#readme",
+  "os": [
+    "linux"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-cua": "*",
+    "@deepseek-ai/schemastery": "*"
+  }
+}
