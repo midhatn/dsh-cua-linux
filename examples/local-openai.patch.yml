@@ -10,13 +10,20 @@
         api: openai-completions
         baseURL: "http://127.0.0.1:8080/v1"
         apiKeyEnv: LOCAL_LLM_API_KEY
+        # Local servers send nothing while reading a long prompt. After a restart the
+        # prompt cache is empty, so re-reading a long chat can exceed the 300 s default
+        # idle timeout and Harness retries forever. Allow up to 1 hour.
+        streamIdleTimeoutMs: 3600000
         compat:
           thinkingFormat: deepseek
         models:
           - id: deepseek-v4.1-flash
             name: "DeepSeek-V4.1-Flash (Local Vision + CUA)"
-            contextWindow: 1048576
-            maxTokens: 131072
+            # Harness-side budget, smaller than the server's 1M window on purpose:
+            # auto-compaction triggers at min(0.8 x W, W - maxTokens - 65536) = ~319K tokens,
+            # which keeps a cold re-read after a restart short.
+            contextWindow: 450000
+            maxTokens: 65536
             input:
               - text
               - image
